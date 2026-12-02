@@ -1,7 +1,7 @@
 """
-Teste do fluxo do runner contra uma AWS simulada (moto): dispara o "job",
-lê métricas, roda as consultas, calcula custo, apaga a saída, grava o
-registro e respeita a idempotência e o limite de orçamento.
+Tests the runner flow against a mocked AWS (moto): starts the "job", reads
+metrics, runs the queries, computes cost, deletes the output, writes the
+record, and honours idempotency and the budget limit.
 
     python tests/test_core_moto.py
 """
@@ -26,7 +26,7 @@ def main():
     s3.create_bucket(Bucket="bkt")
     boto3.client("glue").create_job(Name=env.job_name, Role="r",
                                     Command={"Name": "glueetl", "ScriptLocation": "s3://bkt/x.py"})
-    core.time.sleep = lambda s: None  # sem esperas no teste
+    core.time.sleep = lambda s: None  # no waiting in tests
 
     plan = C.build_plan(["smoke"])
     for it in plan:
@@ -37,18 +37,18 @@ def main():
         print("DDL:", core.table_ddl(env, "t", it).splitlines()[-3:])
         rec = core.run_one(env, it, budget_usd=10)
         assert rec["status"] == "ok", rec
-        assert "q5_agreg_larga_scanned_bytes" in rec
+        assert "q5_wide_agg_scanned_bytes" in rec
         assert not s3.list_objects_v2(Bucket="bkt", Prefix=f"lake/{it['key']}/").get("Contents")
-    again = core.run_one(env, plan[0], budget_usd=10)  # idempotente
+    again = core.run_one(env, plan[0], budget_usd=10)  # idempotent
     assert again["key"] == plan[0]["key"]
     assert len(core.load_records(env)) == len(plan)
     try:
         core.run_one(env, dict(C.build_plan(["e1"])[0]), budget_usd=0.0)
-        raise AssertionError("deveria ter parado pelo orçamento")
+        raise AssertionError("should have stopped on the budget")
     except core.BudgetExceeded as e:
-        print("orçamento ok:", e)
-    print("gasto registrado:", round(core.spent_usd(env), 4))
-    print("Teste do runner passou.")
+        print("budget ok:", e)
+    print("recorded spend:", round(core.spent_usd(env), 4))
+    print("Runner test passed.")
 
 
 if __name__ == "__main__":

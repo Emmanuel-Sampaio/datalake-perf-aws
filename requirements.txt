@@ -6,5 +6,5 @@ statsmodels>=0.14
 matplotlib>=3.7
 tabulate>=0.9
 
-# apenas para os testes locais (opcional):
+# local tests only (optional):
 # pyspark==4.0.1  pyarrow  moto[s3,glue,athena]

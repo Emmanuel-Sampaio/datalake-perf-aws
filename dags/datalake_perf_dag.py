@@ -1,12 +1,11 @@
 """
-DAG do experimento (Airflow 2.10, rodando localmente no Docker).
+Experiment DAG (Airflow 2.10, running locally in Docker).
 
-Cada rodada do plano vira uma task mapeada que dispara o job Glue, roda as
-consultas no Athena e grava o registro no S3. O mesmo código do CLI
-(experiment/core.py) é usado aqui, então as duas formas de rodar são
-equivalentes e retomáveis.
+Each run of the plan becomes a mapped task that starts the Glue job, runs the
+Athena queries and writes the record to S3. It reuses the CLI code
+(experiment/core.py), so both ways of running are equivalent and resumable.
 
-Disparo pela UI com "Trigger DAG w/ config", por exemplo:
+Trigger it from the UI with "Trigger DAG w/ config", for example:
     {"experiments": ["e1"], "reps": 5}
 """
 import os
@@ -33,14 +32,14 @@ BUDGET = float(os.environ.get("DATALAKE_BUDGET", C.DEFAULT_BUDGET_USD))
     max_active_runs=1,
     params={
         "experiments": Param(["smoke"], type="array", description="smoke, e1, e2, e3"),
-        "reps": Param(None, type=["null", "integer"], description="vazio = padrão (5; smoke 1)"),
+        "reps": Param(None, type=["null", "integer"], description="empty = default (5; smoke 1)"),
     },
-    tags=["avaliacao-desempenho"],
+    tags=["performance-evaluation"],
 )
 def datalake_perf():
 
     @task
-    def preparar(**ctx):
+    def prepare(**ctx):
         from experiment.core import ensure_zones_table, load_env
         ensure_zones_table(load_env(STACK, REGION))
         p = ctx["params"]
@@ -48,13 +47,13 @@ def datalake_perf():
 
     @task(retries=1, retry_delay=timedelta(minutes=2), max_active_tis_per_dag=1,
           execution_timeout=timedelta(minutes=90))
-    def rodada(item):
+    def run_round(item):
         from experiment.core import load_env, run_one
         rec = run_one(load_env(STACK, REGION), item, budget_usd=BUDGET)
-        return {"key": rec["key"], "status": rec["status"], "custo": rec["cost_total_usd"]}
+        return {"key": rec["key"], "status": rec["status"], "cost": rec["cost_total_usd"]}
 
     @task(trigger_rule="all_done")
-    def consolidar():
+    def consolidate():
         import io
 
         import pandas as pd
@@ -66,10 +65,10 @@ def datalake_perf():
         df.to_csv(buf, index=False)
         env.session.client("s3").put_object(Bucket=env.bucket, Key="results/results.csv",
                                             Body=buf.getvalue().encode())
-        return f"{len(df)} registros em s3://{env.bucket}/results/results.csv"
+        return f"{len(df)} records in s3://{env.bucket}/results/results.csv"
 
-    rodadas = rodada.expand(item=preparar())
-    rodadas >> consolidar()
+    rounds = run_round.expand(item=prepare())
+    rounds >> consolidate()
 
 
 datalake_perf()

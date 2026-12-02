@@ -1,18 +1,19 @@
-"""Configuração do experimento: preços, volumes, planos e esquema de saída."""
+"""Experiment configuration: prices, data volumes, plans and output schema."""
 import random
 
-# ---------------------------------------------------------------- preços (us-east-1)
-# Fonte: https://aws.amazon.com/glue/pricing/ e https://aws.amazon.com/athena/pricing/
-GLUE_USD_PER_DPU_HOUR = 0.44      # job Spark padrão
-GLUE_MIN_BILLED_S = 60            # Glue 2.0+: cobrança por segundo, mínimo de 1 minuto
-DPU_PER_WORKER = {"G.1X": 1}      # 1 worker G.1X = 1 DPU (4 vCPU, 16 GB)
-ATHENA_USD_PER_TB = 5.0           # SQL sobre S3
-ATHENA_MIN_BYTES = 10 * 1024**2   # mínimo cobrado por consulta (arredondamento)
+# ---------------------------------------------------------------- prices (us-east-1)
+# Source: https://aws.amazon.com/glue/pricing/ and https://aws.amazon.com/athena/pricing/
+GLUE_USD_PER_DPU_HOUR = 0.44      # standard Spark job
+GLUE_MIN_BILLED_S = 60            # Glue 2.0+: per-second billing, 1-minute minimum
+DPU_PER_WORKER = {"G.1X": 1}      # 1 G.1X worker = 1 DPU (4 vCPU, 16 GB)
+ATHENA_USD_PER_TB = 5.0           # SQL over S3
+ATHENA_MIN_BYTES = 10 * 1024**2   # minimum billed per query
 
 WORKER_TYPE = "G.1X"
-DEFAULT_BUDGET_USD = 45.0         # o runner para antes de passar deste gasto acumulado
+DEFAULT_BUDGET_USD = 45.0         # the runner stops before measured spend exceeds this
 
-# ---------------------------------------------------------------- dados
+
+# ---------------------------------------------------------------- data
 def _months(y0, m0, n):
     out, y, m = [], y0, m0
     for _ in range(n):
@@ -22,15 +23,16 @@ def _months(y0, m0, n):
             y, m = y + 1, 1
     return out
 
+
 VOLUMES = {
-    "1m": _months(2023, 1, 1),    # só para o teste de fumaça
+    "1m": _months(2023, 1, 1),    # smoke test only
     "3m": _months(2023, 1, 3),
     "12m": _months(2023, 1, 12),
     "24m": _months(2023, 1, 24),
 }
 ALL_MONTHS = VOLUMES["24m"]
 
-# Esquema de saída do ETL (mesma ordem de glue/etl_job.py) com tipos do Athena.
+# ETL output schema (same order as glue/etl_job.py) with Athena types.
 OUT_SCHEMA = [
     ("VendorID", "int"), ("tpep_pickup_datetime", "timestamp"),
     ("tpep_dropoff_datetime", "timestamp"), ("passenger_count", "int"),
@@ -48,35 +50,35 @@ OUT_SCHEMA = [
 OUT_COLUMNS = [c for c, _ in OUT_SCHEMA]
 PARTITION_COL = {"none": None, "month": "pickup_month", "day": "pickup_date", "zone": "pulocationid"}
 
-# ---------------------------------------------------------------- consultas do Athena
-# {t} = tabela da execução, {zones} = tabela de zonas, {m0} = primeiro mês,
-# {d0}/{d1} = primeira semana. O filtro por mês + dia permite o partition pruning
-# tanto na partição por mês quanto na por dia (o resultado é o mesmo em todos os layouts).
+# ---------------------------------------------------------------- Athena queries
+# {t} = run table, {zones} = zone lookup table, {m0} = first month,
+# {d0}/{d1} = first week. Filtering on month + day enables partition pruning for
+# both the month and the day layouts (the result is identical in every layout).
 QUERIES = {
-    "q1_filtro_data": """
-        SELECT COUNT(*) AS viagens, AVG(total_amount) AS ticket_medio
+    "q1_date_filter": """
+        SELECT COUNT(*) AS trips, AVG(total_amount) AS avg_ticket
         FROM {t} WHERE pickup_month = '{m0}' AND pickup_date BETWEEN '{d0}' AND '{d1}'""",
-    "q2_agreg_zona": """
-        SELECT pu_borough, pu_zone, COUNT(*) AS viagens, AVG(fare_amount) AS tarifa,
-               AVG(trip_distance) AS distancia
-        FROM {t} GROUP BY pu_borough, pu_zone ORDER BY viagens DESC""",
+    "q2_zone_agg": """
+        SELECT pu_borough, pu_zone, COUNT(*) AS trips, AVG(fare_amount) AS avg_fare,
+               AVG(trip_distance) AS avg_distance
+        FROM {t} GROUP BY pu_borough, pu_zone ORDER BY trips DESC""",
     "q3_top_n": """
-        SELECT PULocationID, DOLocationID, COUNT(*) AS viagens
-        FROM {t} GROUP BY PULocationID, DOLocationID ORDER BY viagens DESC LIMIT 20""",
+        SELECT PULocationID, DOLocationID, COUNT(*) AS trips
+        FROM {t} GROUP BY PULocationID, DOLocationID ORDER BY trips DESC LIMIT 20""",
     "q4_join": """
-        SELECT z.Borough, t.pickup_hour, AVG(t.tip_amount) AS gorjeta, COUNT(*) AS viagens
+        SELECT z.Borough, t.pickup_hour, AVG(t.tip_amount) AS avg_tip, COUNT(*) AS trips
         FROM {t} t JOIN {zones} z ON t.DOLocationID = CAST(z.LocationID AS integer)
         WHERE t.payment_type = 1 GROUP BY z.Borough, t.pickup_hour""",
-    "q5_agreg_larga": """
-        SELECT pu_borough, COUNT(*) AS viagens, SUM(total_amount) AS receita,
-               AVG(fare_amount) AS tarifa, AVG(tip_amount) AS gorjeta,
-               AVG(tolls_amount) AS pedagio, AVG(congestion_surcharge) AS congest,
-               AVG(trip_duration_min) AS duracao, AVG(avg_speed_mph) AS velocidade,
-               MAX(trip_distance) AS dist_max, AVG(passenger_count) AS passageiros
+    "q5_wide_agg": """
+        SELECT pu_borough, COUNT(*) AS trips, SUM(total_amount) AS revenue,
+               AVG(fare_amount) AS avg_fare, AVG(tip_amount) AS avg_tip,
+               AVG(tolls_amount) AS avg_tolls, AVG(congestion_surcharge) AS avg_congestion,
+               AVG(trip_duration_min) AS avg_duration, AVG(avg_speed_mph) AS avg_speed,
+               MAX(trip_distance) AS max_distance, AVG(passenger_count) AS avg_passengers
         FROM {t} GROUP BY pu_borough""",
 }
 
-# ---------------------------------------------------------------- planos
+# ---------------------------------------------------------------- plans
 BASE = dict(fmt="parquet", codec="snappy", partition="none", size="auto",
             volume="12m", workers=2, queries=True)
 
@@ -89,7 +91,7 @@ FORMAT_CODECS = [
 
 
 def experiment_configs(exp):
-    """Configurações (sem repetições) de cada experimento."""
+    """Configurations (without repetitions) of each experiment."""
     if exp == "smoke":
         base = dict(BASE, volume="1m")
         return [dict(base, exp=exp, **c) for c in (
@@ -98,15 +100,15 @@ def experiment_configs(exp):
             dict(fmt="orc", codec="zstd", partition="zone", size="small"),
             dict(fmt="parquet", codec="snappy", partition="day", size="large"),
         )]
-    if exp == "e1":  # formato x compressão
+    if exp == "e1":  # format x compression
         return [dict(BASE, exp=exp, fmt=f, codec=c) for f, c in FORMAT_CODECS]
-    if exp == "e2":  # particionamento x tamanho de arquivo (Parquet + Snappy)
+    if exp == "e2":  # partitioning x file size (Parquet + Snappy)
         return [dict(BASE, exp=exp, partition=p, size=s)
                 for p in ("none", "month", "day", "zone") for s in ("small", "medium", "large")]
-    if exp == "e3":  # escalabilidade: workers x volume (sem consultas)
+    if exp == "e3":  # scalability: workers x volume (no queries)
         return [dict(BASE, exp=exp, workers=w, volume=v, queries=False)
                 for w in (2, 5, 10) for v in ("3m", "12m", "24m")]
-    raise ValueError(f"experimento desconhecido: {exp}")
+    raise ValueError(f"unknown experiment: {exp}")
 
 
 DEFAULT_REPS = {"smoke": 1, "e1": 5, "e2": 5, "e3": 5}
@@ -122,7 +124,7 @@ def run_key(c, rep):
 
 
 def build_plan(exps, reps=None, seed=42):
-    """Lista de execuções (config + repetição) em ordem aleatória por experimento."""
+    """List of runs (config + repetition), randomly ordered within each experiment."""
     plan = []
     for exp in exps:
         n = reps or DEFAULT_REPS[exp]
@@ -133,13 +135,13 @@ def build_plan(exps, reps=None, seed=42):
     return plan
 
 
-# ---------------------------------------------------------------- estimativa de custo
-# Segundos de processamento por mês de dados com 1 executor (G.1X x2 = 1 executor).
-# Valores conservadores (pessimistas) só para estimar o gasto antes de rodar.
+# ---------------------------------------------------------------- cost estimate
+# Processing seconds per month of data with 1 executor (2 x G.1X = 1 executor).
+# Conservative (pessimistic) values, used only to estimate spend before running.
 _SEC_PER_MONTH = {"csv": 40, "json": 70, "parquet": 25, "orc": 28}
 _CODEC_FACTOR = {"none": 1.0, "snappy": 1.05, "gzip": 1.5, "zlib": 1.4, "zstd": 1.2}
 _STARTUP_S = 60
-# Bytes de saída por mês (aprox.) para estimar o custo do Athena.
+# Approximate output bytes per month, used to estimate the Athena cost.
 _OUT_MB_PER_MONTH = {"csv": 750, "json": 2000, "parquet": 120, "orc": 110}
 _COMPRESS = {"none": 1.0, "snappy": 0.6, "gzip": 0.2, "zlib": 0.25, "zstd": 0.25}
 
@@ -158,7 +160,7 @@ def estimate_run(c):
         if c["fmt"] in ("csv", "json"):
             comp = 1.0 if c["codec"] == "none" else 0.2
         out_bytes = _OUT_MB_PER_MONTH[c["fmt"]] * comp * months * 1024**2
-        # formatos por linha leem tudo; colunares leem ~30% das colunas
+        # row formats read everything; columnar formats read ~30% of the columns
         frac = 1.0 if c["fmt"] in ("csv", "json") else 0.3
         scanned = max(ATHENA_MIN_BYTES, out_bytes * frac) * len(QUERIES)
         athena = scanned / 1024**4 * ATHENA_USD_PER_TB

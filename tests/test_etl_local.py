@@ -1,10 +1,10 @@
 """
-Teste local do job ETL com dados sintéticos no formato da TLC.
+Local test of the ETL job with synthetic data in the TLC format.
 
-Gera 2 meses de dados com variações de esquema reais (tipos e maiúsculas
-diferentes entre meses), roda o job em todas as combinações de formato,
-compressão, partição e tamanho de arquivo usadas no experimento e confere
-se a saída pode ser relida com o mesmo número de linhas.
+Generates 2 months of data with the schema drift found in the real files
+(different types and capitalization between months), runs the job for the
+format, compression, partitioning and file-size combinations used in the
+experiment, and checks that the output reads back with the same row count.
 
     python tests/test_etl_local.py
 """
@@ -32,7 +32,7 @@ def make_month(path, year, month, n, variant):
     rows = []
     for _ in range(n):
         pu = start + timedelta(minutes=rnd.randint(0, 27 * 24 * 60))
-        dur = rnd.choice([0.5, 3, 12, 25, 45, 400])  # inclui viagens inválidas
+        dur = rnd.choice([0.5, 3, 12, 25, 45, 400])  # includes invalid trips
         rows.append({
             "VendorID": rnd.choice([1, 2]),
             "tpep_pickup_datetime": pu,
@@ -50,7 +50,7 @@ def make_month(path, year, month, n, variant):
             ("Airport_fee" if variant else "airport_fee"): 0.0,
         })
     df = pd.DataFrame(rows)
-    if variant:  # mês com tipos diferentes, como acontece nos arquivos reais
+    if variant:  # month with different types, as in the real files
         df["VendorID"] = df["VendorID"].astype("int32")
         df["payment_type"] = df["payment_type"].astype("float64")
     df.to_parquet(path, index=False)
@@ -94,7 +94,7 @@ def main():
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             print(r.stderr[-3000:])
-            raise SystemExit(f"FALHOU: {fmt} {codec} {part} {size}")
+            raise SystemExit(f"FAILED: {fmt} {codec} {part} {size}")
         m = json.load(open(met))
         reader = spark.read
         if fmt == "csv":
@@ -103,14 +103,14 @@ def main():
         n = back.count()
         cols = set(c.lower() for c in back.columns)
         missing = [c for c in OUT_COLUMNS if c.lower() not in cols]
-        assert not missing, f"colunas ausentes: {missing}"
+        assert not missing, f"missing columns: {missing}"
         expected = expected or n
-        assert n == expected and n > 0, f"linhas {n} != {expected}"
-        print(f"OK {fmt:7s} {codec:6s} {part:5s} {size:6s} linhas={n} arquivos={m['out_files']:4d} "
+        assert n == expected and n > 0, f"rows {n} != {expected}"
+        print(f"OK {fmt:7s} {codec:6s} {part:5s} {size:6s} rows={n} files={m['out_files']:4d} "
               f"bytes={m['out_bytes']:>10,} proc={m['processing_s']}s")
     spark.stop()
     shutil.rmtree(tmp)
-    print("Todos os casos passaram.")
+    print("All cases passed.")
 
 
 if __name__ == "__main__":

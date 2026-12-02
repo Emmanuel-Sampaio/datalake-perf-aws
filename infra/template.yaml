@@ -1,17 +1,16 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Trabalho de Avaliacao de Desempenho - data lake (S3 + Glue + Athena) com
-  travas de custo: lifecycle no S3, limite de bytes por consulta no Athena e
-  alerta de orcamento por e-mail.
+  Performance evaluation of a data lake (S3 + Glue + Athena) with cost guards:
+  S3 lifecycle rules, a per-query scan limit in Athena and an e-mail budget alert.
 
 Parameters:
   AlertEmail:
     Type: String
-    Description: E-mail que recebe os alertas de orcamento
+    Description: E-mail address that receives the budget alerts
   BudgetLimitUSD:
     Type: Number
     Default: 50
-    Description: Limite mensal do alerta de orcamento (USD, sem descontar creditos)
+    Description: Monthly budget alert limit (USD, before credits)
   GlueVersion:
     Type: String
     Default: "4.0"
@@ -29,19 +28,19 @@ Resources:
         RestrictPublicBuckets: true
       LifecycleConfiguration:
         Rules:
-          - Id: apaga-saidas-do-lake
+          - Id: expire-lake-outputs
             Status: Enabled
             Prefix: lake/
             ExpirationInDays: 2
-          - Id: apaga-resultados-athena
+          - Id: expire-athena-results
             Status: Enabled
             Prefix: athena-results/
             ExpirationInDays: 1
-          - Id: apaga-temporarios-glue
+          - Id: expire-glue-temp
             Status: Enabled
             Prefix: glue-temp/
             ExpirationInDays: 1
-          - Id: aborta-uploads-incompletos
+          - Id: abort-incomplete-uploads
             Status: Enabled
             AbortIncompleteMultipartUpload:
               DaysAfterInitiation: 1
@@ -58,7 +57,7 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
       Policies:
-        - PolicyName: acesso-bucket-experimento
+        - PolicyName: experiment-bucket-access
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
@@ -107,7 +106,7 @@ Resources:
       WorkGroupConfiguration:
         EnforceWorkGroupConfiguration: true
         PublishCloudWatchMetricsEnabled: false
-        BytesScannedCutoffPerQuery: 64424509440   # 60 GB por consulta, no maximo
+        BytesScannedCutoffPerQuery: 64424509440   # at most 60 GB per query
         EngineVersion:
           SelectedEngineVersion: Athena engine version 3
         ResultConfiguration:
@@ -124,7 +123,7 @@ Resources:
           Amount: !Ref BudgetLimitUSD
           Unit: USD
         CostTypes:
-          IncludeCredit: false     # mede o gasto real, mesmo pago com creditos
+          IncludeCredit: false     # track real spend, even when paid with credits
           IncludeRefund: false
       NotificationsWithSubscribers:
         - Notification:

@@ -1,6 +1,6 @@
 """
-Gera um results.csv FICTÍCIO só para testar analysis/analyze.py.
-Os números NÃO são resultados do experimento e não devem ir para o relatório.
+Generates a FAKE results.csv only to test analysis/analyze.py.
+These numbers are NOT experiment results and must not be used in any report.
 
     python tests/make_fake_results.py /tmp/fake.csv
 """
@@ -34,4 +34,4 @@ for it in C.build_plan(C.EXPERIMENTS):
     rows.append(r)
 out = sys.argv[1] if len(sys.argv) > 1 else "fake_results.csv"
 pd.DataFrame(rows).to_csv(out, index=False)
-print(f"{len(rows)} linhas FICTÍCIAS -> {out}")
+print(f"{len(rows)} FAKE rows -> {out}")

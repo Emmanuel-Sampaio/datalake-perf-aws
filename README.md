@@ -1,93 +1,121 @@
-# Desempenho de um data lake na AWS: formato, compressão, particionamento e paralelismo
+# Data lake performance on AWS: file format, compression, partitioning and parallelism
 
-Trabalho final de Avaliação de Desempenho de Sistemas de Computação.
-O código cria a infraestrutura, roda o experimento com repetições e controle de
-custo, e gera as tabelas, a ANOVA e os gráficos do artigo. Você só executa os
-comandos abaixo, na ordem.
+Final project for a *Performance Evaluation of Computer Systems* course.
+It measures how data-layout decisions in an S3 data lake affect the run time,
+the data scanned and the cost of a typical pipeline: **AWS Glue (Spark) ETL →
+S3 data lake → Amazon Athena queries**, orchestrated by **Apache Airflow** or a
+Python runner, with the infrastructure defined as code (**CloudFormation**).
 
-**Custo estimado:** cerca de US$ 26 no total (Glue ≈ US$ 21, Athena ≈ US$ 5, S3 centavos).
-**Travas de custo:** o runner para sozinho antes de passar de **US$ 45** de gasto
-medido; o Athena recusa consultas que varreriam mais de 60 GB; as saídas do lake
-são apagadas logo após cada medição (e expiram em 2 dias, por segurança); e você
-recebe um e-mail se o gasto do mês passar de US$ 25, US$ 40 ou a previsão passar de US$ 50.
+The repository creates the infrastructure, runs the experiments with repetitions
+and cost guards, and produces the summary tables, ANOVAs and charts.
+
+**Estimated cost:** about US$ 26 for the full design with 5 repetitions
+(Glue ≈ US$ 21, Athena ≈ US$ 5, S3 cents).
+**Cost guards:** the runner stops itself before the measured spend exceeds
+**US$ 45**; Athena refuses any query that would scan more than 60 GB; each run's
+lake output is deleted right after it is measured (and expires after 2 days as a
+safety net); and an AWS Budgets alert e-mails you at US$ 25, US$ 40, or when the
+monthly forecast exceeds US$ 50.
 
 ---
 
-## 0. Preparação (uma vez, ~15 min)
+## Experiments
 
-1. **Conta AWS** com os créditos. Tudo roda na região `us-east-1`.
-2. **No seu computador:** Python 3.10+ e [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
-   Docker Desktop só se quiser usar o Airflow (opcional).
-   No Windows, rode os arquivos `.sh` pelo **WSL** ou **Git Bash**; os comandos `python` funcionam em qualquer terminal.
-3. **Chave de acesso:** no console da AWS, abra **IAM → Users → Create user**, nome
-   `tcc-runner`, **Attach policies directly → AdministratorAccess**. Depois, no usuário,
-   **Security credentials → Create access key → Command Line Interface (CLI)** e copie as duas chaves.
-4. Configure e teste:
+| Experiment | Factors (levels) | Fixed | Runs |
+|---|---|---|---|
+| **E1** format × compression | CSV/JSON (none, gzip); Parquet (none, snappy, gzip, zstd); ORC (none, snappy, zlib, zstd) | 12 months, no partitioning, 2 workers | 12 × reps |
+| **E2** partitioning × file size | partitioning (none, month, day, pickup zone) × files (small = ≤50k rows, medium = ≤500k, large = no limit) | Parquet+Snappy, 12 months, 2 workers | 12 × reps |
+| **E3** scalability | G.1X workers (2, 5, 10) × volume (3, 12, 24 months) | Parquet+Snappy, no queries | 9 × reps |
 
-```bash
-aws configure                 # cole as chaves; region: us-east-1; output: json
-aws sts get-caller-identity   # deve mostrar o número da sua conta
+**Workload:** NYC TLC Yellow Taxi trip records, Jan/2023–Dec/2024 (~1.2 GB of
+Parquet, ~80 million trips). The ETL normalizes the monthly schemas, removes
+invalid trips, derives duration, speed, date, month and hour, and joins the taxi
+zone lookup for pickup and drop-off. Five Athena queries run on each output:
+date filter (month + first week), aggregation by zone, top-20 origin–destination
+pairs, a JOIN with the zone table, and a wide multi-column aggregation.
+
+**Measured per run:** processing time inside the job, Glue billed time and
+startup overhead, input and output bytes, number of files, and, for E1 and E2,
+engine time, queue and planning time and bytes scanned for each Athena query,
+plus the cost in US$. Runs are randomly ordered (fixed seed) within each experiment.
+
+**Hypotheses:**
+- **H1** columnar formats (Parquet/ORC) with compression greatly reduce data scanned and query cost compared with row formats (CSV/JSON);
+- **H2** many small files hurt query performance more than the choice of codec;
+- **H3** adding workers yields diminishing returns, bounded by the serial fraction of the job (Amdahl's law);
+- **H4** partitioning reduces data scanned for queries that filter on the partition key, but over-partitioning (high cardinality) hurts overall performance.
+
+## Repository layout
+
+```
+infra/template.yaml        CloudFormation: S3, IAM, Glue job, Glue database, Athena workgroup, budget
+glue/etl_job.py            parameterized PySpark job (runs on Glue and locally)
+experiment/config.py       prices, volumes, experiment plans, queries, cost estimate
+experiment/core.py         one run: Glue → metrics → Athena → cost → cleanup → record
+experiment/run.py          command line: plan, estimate, run, status, collect
+dags/datalake_perf_dag.py  Airflow DAG with one mapped task per run
+analysis/analyze.py        95% CIs, ANOVA, Tukey HSD, speedup, Amdahl fit, charts
+scripts/                   setup, data download, local Airflow, teardown
+tests/                     ETL test (local Spark), runner test (mocked AWS), fake data for the analysis
 ```
 
-5. Prepare o projeto:
+---
+
+## How to run
+
+### 0. Prerequisites
+
+- An AWS account; everything runs in `us-east-1`.
+- Python 3.10+ and [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
+  Docker is only needed for the optional Airflow UI.
+- An IAM user with `AdministratorAccess` (the stack creates an IAM role and a budget) and an access key:
 
 ```bash
-cd datalake-perf
+aws configure                 # region: us-east-1, output: json
+aws sts get-caller-identity
 python -m venv .venv
-source .venv/bin/activate          # Windows (PowerShell): .venv\Scripts\Activate.ps1
+source .venv/bin/activate     # Windows cmd: .venv\Scripts\activate.bat
 pip install -r requirements.txt
 ```
 
-## 1. Infraestrutura (~3 min, grátis)
+### 1. Infrastructure (~3 min, free)
 
 ```bash
-bash scripts/01_setup.sh seu-email@exemplo.com
+bash scripts/01_setup.sh you@example.com
 ```
 
-Cria bucket S3, papel IAM, banco do Glue, job `datalake-perf-etl`, workgroup do
-Athena e o alerta de orçamento. **Confirme o e-mail** "AWS Notification - Subscription Confirmation".
-
-## 2. Dataset (~5–15 min, grátis)
+### 2. Dataset (~5–15 min, free)
 
 ```bash
-bash scripts/02_download_data.sh
+bash scripts/02_download_data.sh     # copies 24 monthly files + zone lookup from the TLC site to S3
 ```
 
-Copia 24 meses do NYC Yellow Taxi (jan/2023–dez/2024, ~1,3 GB em Parquet, ~80 milhões
-de viagens) e a tabela de zonas do site da TLC para o S3. Termina com "24 objetos".
-Se a sua internet for lenta, rode o mesmo script no **AWS CloudShell** (ícone `>_` no
-console; *Actions → Upload file* para enviar o script).
-
-## 3. Teste de fumaça (~15 min, < US$ 0,20)
+### 3. Smoke test (~15 min, < US$ 0.20)
 
 ```bash
 python -m experiment.run run --exp smoke
 python -m experiment.run status
 ```
 
-Roda 4 combinações com 1 mês de dados, cobrindo CSV, JSON, Parquet, ORC e os três
-tipos de partição. **Se aparecer `[ERRO]`, me mande a saída do terminal antes de seguir.**
+Four combinations with one month of data, covering CSV, JSON, Parquet, ORC and the three partitioning schemes.
 
-## 4. Experimento completo (~12 h de máquina ligada, ~US$ 26)
-
-Veja a estimativa e depois rode um experimento por vez (cada comando pode ser
-interrompido e repetido: ele retoma de onde parou, sem pagar de novo):
+### 4. Experiments
 
 ```bash
 python -m experiment.run estimate --exp e1 e2 e3
-python -m experiment.run run --exp e1 --parallel 2    # ~5 h
-python -m experiment.run run --exp e2 --parallel 2    # ~4,5 h
-python -m experiment.run run --exp e3 --parallel 2    # ~2 h
-python -m experiment.run status                       # progresso e gasto a qualquer momento
+python -m experiment.run run --exp e1 --parallel 2
+python -m experiment.run run --exp e2 --parallel 2
+python -m experiment.run run --exp e3 --parallel 2
+python -m experiment.run status          # progress and measured spend at any time
 ```
 
-Deixe o computador sem suspender (macOS: prefixe com `caffeinate -i`; Windows:
-*Energia → Nunca suspender*). Se uma rodada falhar, rode o mesmo comando de novo.
+Every run is idempotent: interrupt at any time and re-run the same command to
+resume; completed runs are skipped and failed ones are retried.
 
-### Execução acelerada (a usada neste trabalho, ~2–3 h)
-
-O job aceita até 6 execuções simultâneas (`MaxConcurrentRuns: 6`). Rodando os três
-experimentos ao mesmo tempo, um por terminal, com 3 repetições:
+**Faster schedule (~2–3 h).** The job accepts up to 6 concurrent runs
+(`MaxConcurrentRuns: 6`), so the three experiments can run at the same time, one
+per terminal. `--reps 3` finishes the full design sooner; running the same
+commands later without `--reps` adds repetitions 4 and 5 only.
 
 ```bash
 python -m experiment.run run --exp e1 --parallel 2 --reps 3    # terminal 1
@@ -95,95 +123,61 @@ python -m experiment.run run --exp e2 --parallel 2 --reps 3    # terminal 2
 python -m experiment.run run --exp e3 --parallel 2 --reps 3    # terminal 3
 ```
 
-Rodar depois os mesmos comandos sem `--reps 3` completa a 4ª e a 5ª repetição.
+**With Airflow.** `bash scripts/03_airflow.sh` starts Airflow 2.10.5 locally
+(UI at http://localhost:8080). Trigger the `datalake_perf` DAG with a config such
+as `{"experiments": ["e1"]}`. It runs one experiment run at a time and writes the
+same records as the CLI, so both can be mixed.
 
-### Windows
-
-- Use o **cmd** para os comandos `python` e `aws`. Ative o ambiente com `.venv\Scripts\activate.bat`.
-- Rode os scripts `.sh` no **AWS CloudShell**, que já tem a AWS configurada: *Actions → Upload file* com
-  o zip do projeto, depois `unzip -o datalake-perf.zip && cd datalake-perf && export AWS_REGION=us-east-1`.
-- No Windows, **Ctrl+C não interrompe o runner** enquanto ele espera o Glue. Para parar, feche a janela do
-  terminal; para retomar, rode o mesmo comando em um terminal novo.
-- Se trocar algum arquivo `.py` com um experimento rodando, reinicie aquele terminal: o código é carregado
-  só quando o comando começa.
-
-### Alternativa: pelo Airflow (orquestração da proposta)
-
-```bash
-bash scripts/03_airflow.sh        # mostra usuário e senha; UI em http://localhost:8080
-```
-
-Na UI, abra a DAG `datalake_perf`, clique em **Trigger DAG w/ config** e use
-`{"experiments": ["smoke"]}` (depois `["e1"]`, `["e2"]`, `["e3"]`). O Airflow local
-roda uma rodada por vez, então leva o dobro do tempo do CLI com `--parallel 2`.
-Os dois caminhos gravam os mesmos registros, então dá para misturar: por exemplo,
-rodar o smoke pelo Airflow (para o print da DAG no artigo) e o resto pelo CLI.
-Para parar: `docker rm -f datalake-airflow`.
-
-## 5. Resultados e análise (~1 min)
+### 5. Results and analysis
 
 ```bash
 python -m experiment.run collect --out results/results.csv
 python analysis/analyze.py
 ```
 
-Em `analysis/out/` ficam os resumos com IC 95%, as ANOVAs (com % da variação
-explicada por fator), o ajuste da Lei de Amdahl, os gráficos e `resultados.md`.
-**Me envie `results/results.csv`** para eu escrever a seção de resultados e discussão.
+`analysis/out/` receives the summaries with 95% CIs, the ANOVA tables (with the
+percentage of variation explained by each factor), the Amdahl fit, the charts
+and `results.md`.
 
-## 6. Limpeza (no fim, obrigatório)
+### 6. Teardown
 
 ```bash
 bash scripts/99_teardown.sh
 ```
 
-Depois apague a chave de acesso em **IAM → Users → tcc-runner → Security credentials**.
+Then remove the access key (and `AdministratorAccess`, if it was added only for this project).
 
----
+### Windows notes
 
-## O que é medido
+- Run the `python` and `aws` commands in **cmd**; activate the environment with `.venv\Scripts\activate.bat`.
+- Run the `.sh` scripts in **AWS CloudShell**, which already has AWS credentials:
+  *Actions → Upload file* with a zip of the repository, then
+  `unzip -o <file>.zip && cd <folder> && export AWS_REGION=us-east-1`.
+- On Windows, **Ctrl+C does not interrupt the runner** while it waits for Glue.
+  Close the terminal window to stop it and run the same command in a new one to resume.
+- If you change a `.py` file while an experiment is running, restart that terminal:
+  the code is loaded only when the command starts.
 
-| Experimento | Fatores (níveis) | Fixos | Rodadas |
-|---|---|---|---|
-| **E1** formato × compressão | CSV/JSON (none, gzip); Parquet (none, snappy, gzip, zstd); ORC (none, snappy, zlib, zstd) | 12 meses, sem partição, 2 workers | 12 × 5 = 60 |
-| **E2** particionamento × tamanho de arquivo | partição (nenhuma, mês, dia, zona) × arquivos (small = 50 mil linhas, medium = 500 mil, large = sem limite) | Parquet+Snappy, 12 meses, 2 workers | 12 × 5 = 60 |
-| **E3** escalabilidade | workers G.1X (2, 5, 10) × volume (3, 12, 24 meses) | Parquet+Snappy, sem consultas | 9 × 5 = 45 |
+## Testing without AWS
 
-Cada rodada registra: tempo de processamento medido dentro do job, tempo cobrado e
-overhead de inicialização do Glue, bytes de entrada e saída, nº de arquivos, e, em E1
-e E2, tempo de execução, fila, planejamento e bytes varridos de 5 consultas no Athena
-(filtro por data, agregação por zona, top-N, JOIN com zonas, agregação larga), além do
-custo em US$. A ordem das rodadas é aleatória (semente fixa) dentro de cada experimento.
-
-## Mudanças em relação à proposta (para citar no artigo)
-
-- **Volumes:** 3, 12 e 24 meses de dados reais (≈ 0,15 / 0,6 / 1,2 GB em Parquet de
-  entrada; a saída em JSON sem compressão pode passar de 20 GB), em vez de 10/50/100 GB
-  replicados, para caber em US$ 70 de crédito.
-- **Entrada:** os arquivos brutos são o Parquet publicado pela TLC (não CSV).
-- **Planejamento:** em vez de um fatorial único com 6 fatores, três experimentos
-  fatoriais completos menores (E1, E2, E3), que respondem às hipóteses H1–H4 com
-  muito menos rodadas.
-- **Tamanho de arquivo:** controlado por linhas por arquivo; o tamanho real em MB é medido.
-- **Orquestração:** Airflow local (Docker) em vez do MWAA, que cobra por hora mesmo ocioso;
-  o mesmo código também roda por linha de comando.
-
-## Estrutura
-
-```
-infra/template.yaml        CloudFormation (S3, IAM, Glue, Athena, orçamento)
-glue/etl_job.py            job PySpark parametrizado (roda no Glue e localmente)
-experiment/config.py       preços, volumes, planos, consultas, estimativa de custo
-experiment/core.py         uma rodada: Glue → métricas → Athena → custo → limpeza
-experiment/run.py          linha de comando (plan, estimate, run, status, collect)
-dags/datalake_perf_dag.py  DAG do Airflow com tarefas mapeadas por rodada
-analysis/analyze.py        IC 95%, ANOVA, Tukey, speedup, Amdahl, gráficos
-scripts/                   setup, download, Airflow e remoção
-tests/                     teste local do ETL (Spark), do runner (AWS simulada) e da análise
+```bash
+pip install pyspark pyarrow "moto[s3,glue,athena]"
+python tests/test_etl_local.py       # ETL on synthetic data, all layouts
+python tests/test_core_moto.py       # runner flow against mocked AWS
+python tests/make_fake_results.py /tmp/fake.csv && python analysis/analyze.py --csv /tmp/fake.csv --out /tmp/out
 ```
 
-Preços usados (us-east-1): Glue US$ 0,44 por DPU-hora, cobrança por segundo com
-mínimo de 1 minuto; Athena US$ 5 por TB varrido, mínimo de 10 MB por consulta.
-Fontes: [AWS Glue pricing](https://aws.amazon.com/glue/pricing/),
-[Amazon Athena pricing](https://aws.amazon.com/athena/pricing/),
-[NYC TLC Trip Record Data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page).
+## Design notes
+
+- **Glue 4.0** (Spark 3.3) with **G.1X** workers; with 2 workers there is 1 Spark executor.
+- File size is controlled by rows per file (`maxRecordsPerFile`); the actual size in MB is measured.
+- Output column names are lowercase so that Athena's `MSCK REPAIR TABLE` discovers the partitions.
+- Athena query result reuse is off; tables are created per run and dropped after the queries.
+- Prices used (us-east-1): Glue US$ 0.44 per DPU-hour, per-second billing with a 1-minute minimum;
+  Athena US$ 5 per TB scanned, 10 MB minimum per query.
+
+## Sources
+
+- [AWS Glue pricing](https://aws.amazon.com/glue/pricing/)
+- [Amazon Athena pricing](https://aws.amazon.com/athena/pricing/)
+- [NYC TLC Trip Record Data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)

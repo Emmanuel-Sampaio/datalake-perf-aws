@@ -1,14 +1,14 @@
 """
-Job ETL parametrizado (AWS Glue / PySpark).
+Parameterized ETL job (AWS Glue / PySpark).
 
-Lê os arquivos mensais do NYC Yellow Taxi (Parquet), limpa, enriquece com a
-tabela de zonas e grava o resultado no data lake com o layout pedido:
-formato, compressão, particionamento e tamanho de arquivo.
+Reads the monthly NYC Yellow Taxi files (Parquet), cleans them, enriches them
+with the taxi zone lookup and writes the result to the data lake with the
+requested layout: file format, compression, partitioning and file size.
 
-Ao final grava um JSON de métricas (tempos internos, bytes de entrada,
-arquivos e bytes de saída) em --metrics_path.
+At the end it writes a metrics JSON (internal timings, input bytes, output
+files and bytes) to --metrics_path.
 
-Roda no Glue (usa getResolvedOptions) ou localmente para teste:
+Runs on Glue (uses getResolvedOptions) or locally for testing:
     python glue/etl_job.py --run_id t --raw_path ./raw --zones_path ./zones.csv \
         --months 2023-01 --out_path ./out --fmt parquet --codec snappy \
         --partition none --size auto --metrics_path ./m.json
@@ -27,8 +27,8 @@ from pyspark.sql import SparkSession, functions as F  # noqa: E402
 ARGS = ["run_id", "raw_path", "zones_path", "months", "out_path", "fmt", "codec",
         "partition", "size", "metrics_path"]
 
-# Esquema canônico dos dados brutos (os arquivos da TLC variam de tipo e de
-# maiúsculas/minúsculas entre meses; cada arquivo é lido e convertido para cá).
+# Canonical raw schema (the TLC files change column types and capitalization
+# between months; each file is read separately and cast to this schema).
 RAW_SCHEMA = [
     ("VendorID", "int"), ("tpep_pickup_datetime", "timestamp"),
     ("tpep_dropoff_datetime", "timestamp"), ("passenger_count", "int"),
@@ -40,17 +40,17 @@ RAW_SCHEMA = [
     ("congestion_surcharge", "double"), ("airport_fee", "double"),
 ]
 
-# Colunas de saída, na ordem gravada. Deve ser idêntica a OUT_COLUMNS em
-# experiment/config.py (usada para gerar o DDL do Athena).
+# Output columns, in write order. Must match OUT_COLUMNS in experiment/config.py
+# (used to generate the Athena DDL).
 OUT_COLUMNS = [c for c, _ in RAW_SCHEMA] + [
     "trip_duration_min", "avg_speed_mph", "pickup_date", "pickup_month", "pickup_hour",
     "pu_borough", "pu_zone", "do_borough", "do_zone",
 ]
 
-# Nomes de coluna em minúsculas na saída: o MSCK REPAIR do Athena ignora
-# pastas de partição com maiúsculas (ex.: PULocationID=10).
+# Output column names are lowercase: Athena's MSCK REPAIR ignores partition
+# folders with uppercase names (e.g. PULocationID=10).
 PARTITION_COL = {"none": None, "month": "pickup_month", "day": "pickup_date", "zone": "pulocationid"}
-# Limite de linhas por arquivo (0 = sem limite) para cada nível de tamanho de arquivo.
+# Max rows per file (0 = no limit) for each file-size level.
 ROWS_PER_FILE = {"auto": 0, "small": 50_000, "medium": 500_000, "large": 0}
 CODEC = {
     "csv": {"none": "none", "gzip": "gzip"},
@@ -100,7 +100,7 @@ def input_bytes(paths):
 
 
 def output_stats(out_path):
-    """Conta arquivos de dados e bytes gravados (ignora marcadores do Spark)."""
+    """Count data files and bytes written (ignores Spark marker files)."""
     files, size, dirs = 0, 0, set()
 
     def keep(name):
@@ -197,7 +197,7 @@ def main():
     a = get_args()
     fmt, codec, partition, size = a["fmt"], a["codec"], a["partition"], a["size"]
     if codec not in CODEC[fmt]:
-        raise ValueError(f"codec {codec} inválido para {fmt}")
+        raise ValueError(f"codec {codec} is not valid for {fmt}")
     months = a["months"].split(",")
     paths = [f"{a['raw_path'].rstrip('/')}/yellow_tripdata_{m}.parquet" for m in months]
 
@@ -208,7 +208,7 @@ def main():
     zones = (spark.read.option("header", "true")
              .schema("LocationID int, Borough string, Zone string, service_zone string")
              .csv(a["zones_path"]))
-    # vírgulas em nomes de zona quebrariam o CSV lido pelo Athena (LazySimpleSerDe)
+    # commas in zone names would break the CSV read by Athena (LazySimpleSerDe)
     for c in ("Borough", "Zone"):
         zones = zones.withColumn(c, F.regexp_replace(F.col(c), ",", ";"))
     start, end = month_range(months)

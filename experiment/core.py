@@ -1,13 +1,14 @@
 """
-Execução de uma rodada do experimento na AWS:
+Executes one experiment run on AWS:
 
-1. dispara o job Glue com o layout da configuração;
-2. lê as métricas internas gravadas pelo job;
-3. (se a configuração pedir) cria a tabela no Athena e roda as 5 consultas;
-4. calcula o custo, apaga a saída do S3 e grava o registro em results/runs/<key>.json.
+1. starts the Glue job with the configuration's layout;
+2. reads the internal metrics written by the job;
+3. (if the configuration asks for it) creates the Athena table and runs the 5 queries;
+4. computes the cost, deletes the S3 output and writes the record to results/runs/<key>.json.
 
-Cada rodada é idempotente: se o registro já existe no S3, ela é pulada. Assim,
-dá para interromper e retomar a execução sem refazer (nem pagar de novo) nada.
+Every run is idempotent: if its record already exists in S3, it is skipped. The
+experiment can therefore be interrupted and resumed without redoing (or paying for)
+anything twice.
 """
 import json
 import time
@@ -111,8 +112,8 @@ def run_glue(env, item, log):
                 continue
             raise
     else:
-        raise RuntimeError("não foi possível iniciar o job (limite de execuções simultâneas)")
-    log(f"  glue {run_id} iniciado")
+        raise RuntimeError("could not start the job (concurrent run limit)")
+    log(f"  glue {run_id} started")
     while True:
         jr = glue.get_job_run(JobName=env.job_name, RunId=run_id)["JobRun"]
         if jr["JobRunState"] in ("SUCCEEDED", "FAILED", "TIMEOUT", "STOPPED", "ERROR"):
@@ -133,7 +134,7 @@ def athena(env, sql, timeout_s=1800):
             break
         if time.time() - t0 > timeout_s:
             ath.stop_query_execution(QueryExecutionId=qid)
-            raise RuntimeError(f"consulta excedeu {timeout_s}s: {sql[:80]}")
+            raise RuntimeError(f"query exceeded {timeout_s}s: {sql[:80]}")
         time.sleep(1)
     st = qe.get("Statistics", {})
     if state != "SUCCEEDED":
@@ -199,22 +200,22 @@ def athena_cost(scanned):
     return billed / 1024**4 * C.ATHENA_USD_PER_TB
 
 
-# ------------------------------------------------------------------ uma rodada
+# ------------------------------------------------------------------ one run
 def run_one(env, item, budget_usd=C.DEFAULT_BUDGET_USD, keep_output=False, log=print):
     s3 = env.session.client("s3")
     rec_key = f"{RESULTS_PREFIX}{item['key']}.json"
     done = _get_json(s3, env.bucket, rec_key)
     if done and done.get("status") == "ok":
-        log(f"[pula] {item['key']} já executado")
+        log(f"[skip] {item['key']} already done")
         return done
 
     spent = spent_usd(env)
     est = C.estimate_run(item)["total_usd"]
     if spent + est > budget_usd:
-        raise BudgetExceeded(f"gasto acumulado US$ {spent:.2f} + estimativa US$ {est:.2f} "
-                             f"passaria do limite de US$ {budget_usd:.2f}")
+        raise BudgetExceeded(f"measured spend US$ {spent:.2f} + estimate US$ {est:.2f} "
+                             f"would exceed the US$ {budget_usd:.2f} limit")
 
-    log(f"[roda] {item['key']} (gasto até agora US$ {spent:.2f})")
+    log(f"[run] {item['key']} (spent so far US$ {spent:.2f})")
     rec = {k: item[k] for k in ("key", "exp", "fmt", "codec", "partition", "size",
                                 "volume", "workers", "rep", "queries")}
     rec.update(config_id=C.config_id(item), months_n=len(C.VOLUMES[item["volume"]]),
@@ -246,7 +247,7 @@ def run_one(env, item, budget_usd=C.DEFAULT_BUDGET_USD, keep_output=False, log=p
                     rec[f"{name}_{k}"] = v
                 cost_athena += athena_cost(st["scanned_bytes"])
         rec["status"] = "ok"
-    except Exception as e:  # registra a falha (e o custo) e repassa o erro
+    except Exception as e:  # record the failure (and its cost), then re-raise
         rec["error"] = f"{type(e).__name__}: {e}"
         raise
     finally:
