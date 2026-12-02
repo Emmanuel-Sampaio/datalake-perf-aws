@@ -1,0 +1,154 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Trabalho de Avaliacao de Desempenho - data lake (S3 + Glue + Athena) com
+  travas de custo: lifecycle no S3, limite de bytes por consulta no Athena e
+  alerta de orcamento por e-mail.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: E-mail que recebe os alertas de orcamento
+  BudgetLimitUSD:
+    Type: Number
+    Default: 50
+    Description: Limite mensal do alerta de orcamento (USD, sem descontar creditos)
+  GlueVersion:
+    Type: String
+    Default: "4.0"
+    AllowedValues: ["4.0", "5.0"]
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "datalake-perf-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: apaga-saidas-do-lake
+            Status: Enabled
+            Prefix: lake/
+            ExpirationInDays: 2
+          - Id: apaga-resultados-athena
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: 1
+          - Id: apaga-temporarios-glue
+            Status: Enabled
+            Prefix: glue-temp/
+            ExpirationInDays: 1
+          - Id: aborta-uploads-incompletos
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: glue.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: acesso-bucket-experimento
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "${DataBucket.Arn}/*"
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !GetAtt DataBucket.Arn
+
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: datalake_perf
+
+  EtlJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: datalake-perf-etl
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: !Ref GlueVersion
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 60
+      MaxRetries: 0
+      ExecutionClass: STANDARD
+      ExecutionProperty:
+        MaxConcurrentRuns: 6
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub "s3://${DataBucket}/scripts/etl_job.py"
+      DefaultArguments:
+        "--job-language": python
+        "--job-bookmark-option": job-bookmark-disable
+        "--TempDir": !Sub "s3://${DataBucket}/glue-temp/"
+        "--enable-job-insights": "false"
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: datalake-perf
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: false
+        BytesScannedCutoffPerQuery: 64424509440   # 60 GB por consulta, no maximo
+        EngineVersion:
+          SelectedEngineVersion: Athena engine version 3
+        ResultConfiguration:
+          OutputLocation: !Sub "s3://${DataBucket}/athena-results/"
+
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: datalake-perf-budget
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUSD
+          Unit: USD
+        CostTypes:
+          IncludeCredit: false     # mede o gasto real, mesmo pago com creditos
+          IncludeRefund: false
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+
+Outputs:
+  BucketName:
+    Value: !Ref DataBucket
+  GlueJobName:
+    Value: !Ref EtlJob
+  GlueDatabaseName:
+    Value: !Ref GlueDatabase
+  AthenaWorkGroupName:
+    Value: !Ref AthenaWorkGroup
